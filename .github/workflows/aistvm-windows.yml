@@ -16,12 +16,14 @@ on:
         default: "aistuser"
         type: string
       windows_version:
-        description: "Windows Server 2022 - không cài Microsoft Store và Smooth"
+        description: "Chọn phiên bản Windows - chỉ gồm các runner GitHub còn hỗ trợ"
         required: true
-        default: "windows-2022"
+        default: "windows-2025"
         type: choice
         options:
-          - windows-2022
+          - windows-2025
+          - windows-latest
+          - windows-2025-vs2026
       telegram_user_id:
         description: "ID người dùng Telegram - bot truyền, chỉ để đối chiếu log"
         required: false
@@ -47,7 +49,7 @@ concurrency:
 jobs:
   windows-session:
     name: Windows development/debug
-    runs-on: "${{ inputs.windows_version || 'windows-2022' }}"
+    runs-on: "${{ inputs.windows_version || 'windows-2025' }}"
     timeout-minutes: 360
     defaults:
       run:
@@ -59,6 +61,9 @@ jobs:
       # Muốn đổi hình nền thì thay link ảnh .jpg ở đây
       AISTVM_MONITOR_PORT: "8787"
       AISTVM_WALLPAPER_URL: "https://www.windowslatest.com/wp-content/uploads/2024/05/Bloom-wallpaper-Light.jpg"
+      # Smooth shell: thanh tab/Start thay taskbar Windows, tải bản mới nhất từ GitHub.
+      AISTVM_SMOOTH_URL: "https://github.com/fursonek/smooth/releases/latest/download/smooth.exe"
+      AISTVM_SMOOTH_SHA256_URL: "https://github.com/fursonek/smooth/releases/latest/download/SHA256SUMS.txt"
       # Tag phải được gắn sẵn trên Tailscale auth key dùng cho runner.
       # Key tag:vm cho phép ACL `tag:client -> tag:vm:3389` áp dụng cho máy này.
       AISTVM_TAILSCALE_TAGS: "tag:vm"
@@ -73,6 +78,120 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Install Microsoft Store (bỏ qua nếu image không hỗ trợ)
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Server images ship without the Store; the payload is staged in the
+          # image and `wsreset -i` registers it. Nhưng có image (Server 2022)
+          # không nạp được module Appx dưới PowerShell 7:
+          #   "The 'Get-AppxPackage' command was found in the module 'Appx', but
+          #    the module could not be loaded ... 0x80131539"
+          # Trước đây lỗi này lặp hàng chục lần và đốt gần hết 15 phút. Nay thử
+          # bằng Windows PowerShell 5.1 (nơi Appx nạp được trên mọi image):
+          # không được thì bỏ qua cả bước, phiên vẫn chạy bình thường.
+          $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $os = (Get-CimInstance Win32_OperatingSystem).Caption
+          Write-Host "Image OS: $os"
+          $probe = ''
+          if (Test-Path $ps51) {
+            $probe = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `
+              "try { [void](Get-AppxPackage -ErrorAction Stop); 'APPX_OK' } catch { 'APPX_NO' }" 2>$null | Out-String).Trim()
+          }
+          # -match chứ không phải -eq: ps51 có thể in thêm cảnh báo ra stdout.
+          if ($probe -notmatch 'APPX_OK') {
+            Write-Host 'Image này không dùng được Microsoft Store (module Appx lỗi) - bỏ qua bước cài Store.'
+            "AISTVM_STORE_SKIP=1" >> $env:GITHUB_ENV
+            exit 0
+          }
+          "AISTVM_STORE_SKIP=0" >> $env:GITHUB_ENV
+          # Toàn bộ phần Store chạy trong Windows PowerShell 5.1: Appx và
+          # AppxProvisionedPackage ở đó mới nạp được trên Server 2022/2025.
+          $script = Join-Path $env:RUNNER_TEMP 'aistvm-store.ps1'
+          @'
+          $ErrorActionPreference = 'Continue'
+          function Get-StorePkg {
+            Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          function Test-StoreStaged { $null -ne (Get-StorePkg) }
+          # wsreset -i đăng ký payload có sẵn trong image. Không dùng -Wait: trên Server
+          # nó có thể treo nhiều phút, nên chỉ chờ tới hạn rồi tắt.
+          function Invoke-WsReset {
+            Write-Host 'Store not staged; running wsreset -i ...'
+            $helper = $null
+            try {
+              $helper = Start-Process -FilePath 'wsreset.exe' -ArgumentList '-i' -PassThru -ErrorAction Stop
+            } catch {
+              Write-Host "wsreset could not start: $($_.Exception.Message)"
+              return
+            }
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(150)
+            while (-not (Test-StoreStaged) -and [DateTimeOffset]::UtcNow -lt $deadline) {
+              Start-Sleep -Seconds 4
+            }
+            if ($helper -and -not $helper.HasExited) {
+              Stop-Process -Id $helper.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+          if (Test-StoreStaged) {
+            Write-Host "Microsoft Store already present: $((Get-StorePkg).Version)"
+          } else {
+            Invoke-WsReset
+            # Image nguội đôi khi cần lượt thứ hai mới đăng ký xong.
+            if (-not (Test-StoreStaged)) { Invoke-WsReset }
+          }
+          if (-not (Test-StoreStaged) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+            for ($attempt = 1; $attempt -le 2 -and -not (Test-StoreStaged); $attempt++) {
+              Write-Host "Store payload not staged; winget msstore fallback (attempt $attempt) ..."
+              winget install --id 9WZDNCRFJBMP -e --silent --no-upgrade --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
+              Write-Host "winget fallback exit code: $LASTEXITCODE"
+              if (-not (Test-StoreStaged)) { Start-Sleep -Seconds 10 }
+            }
+          }
+          if (-not (Test-StoreStaged)) {
+            Write-Host 'WARNING: Microsoft Store could not be installed on this image. Continuing without it.'
+            exit 0
+          }
+          $pkg = Get-StorePkg
+          $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'
+          Write-Host "Microsoft Store staged: $($pkg.Version) at $($pkg.InstallLocation)"
+          # 1) Đăng ký cho profile hiện tại (runneradmin) để gói được deploy thật.
+          if (Test-Path $manifest) {
+            try {
+              Add-AppxPackage -Register $manifest -DisableDevelopmentMode -ErrorAction Stop
+              Write-Host 'Store registered for current user.'
+            } catch {
+              Write-Host "Store register (current user) skipped: $($_.Exception.Message)"
+            }
+          }
+          # 2) Provision cho user mới (tài khoản RDP tạo ở bước sau) để họ có Store ngay
+          #    lần đăng nhập đầu. Cú pháp Server: -Online -PackagePath <file> -SkipLicense
+          #    (không có -SkipLicenseConversion).
+          try {
+            $already = Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
+              Where-Object { $_.PackageName -like 'Microsoft.WindowsStore*' -or $_.DisplayName -eq 'Microsoft.WindowsStore' }
+            if ($already) {
+              Write-Host 'Microsoft Store already provisioned for future users.'
+            } else {
+              $candidates = Get-ChildItem -Path $pkg.InstallLocation -Recurse -Include *.msixbundle,*.appxbundle,*.msix,*.appx -ErrorAction SilentlyContinue |
+                Sort-Object Length -Descending
+              $target = $candidates | Select-Object -First 1
+              if ($target) {
+                Write-Host "Provisioning Store from: $($target.FullName)"
+                Add-AppxProvisionedPackage -Online -PackagePath $target.FullName -SkipLicense -ErrorAction Stop | Out-Null
+                Write-Host 'Store provisioned for future users.'
+              } else {
+                Write-Host 'No provisionable package file found in staged payload; relying on logon task.'
+              }
+            }
+          } catch {
+            Write-Host "Provisioning skipped: $($_.Exception.Message)"
+          }
+          '@ | Set-Content -Path $script -Encoding UTF8
+          & $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script
+          Write-Host "Store setup exit code: $LASTEXITCODE"
+          Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
 
       - name: Configure private RDP and Tailscale
         id: prepare
@@ -378,6 +497,42 @@ jobs:
             Remove-Item Env:AISTVM_RDP_PASSWORD -ErrorAction SilentlyContinue
             Remove-Item Env:TAILSCALE_AUTH_KEY -ErrorAction SilentlyContinue
           }
+      - name: Install Smooth shell (best effort)
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Tải smooth.exe từ bản phát hành mới nhất. Nếu lỗi thì bỏ qua, phiên
+          # Windows vẫn chạy với taskbar mặc định.
+          $dir = 'C:\ProgramData\AISTVM\smooth'
+          $exe = Join-Path $dir 'smooth.exe'
+          $ok = $false
+          try {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $env:AISTVM_SMOOTH_URL -OutFile $exe -UserAgent 'AISTVM' -TimeoutSec 150 -ErrorAction Stop
+            $sha = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            try {
+              $sums = (Invoke-WebRequest -Uri $env:AISTVM_SMOOTH_SHA256_URL -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop).Content
+              $sumsText = if ($sums -is [byte[]]) { [Text.Encoding]::UTF8.GetString($sums) } else { [string]$sums }
+              $line = @($sumsText -split "`r?`n") | Where-Object { $_ -match '(?i)smooth\.exe' } | Select-Object -First 1
+              $expected = ''
+              if ($line -match '([0-9a-fA-F]{64})') { $expected = $Matches[1].ToLowerInvariant() }
+              if ($expected -and $expected -ne $sha) { throw 'SHA256 mismatch for smooth.exe' }
+              if ($expected) { Write-Host 'Smooth checksum verified.' }
+            } catch {
+              if ($_.Exception.Message -like '*SHA256 mismatch*') { throw }
+              Write-Host "Smooth checksum skipped: $($_.Exception.Message)"
+            }
+            $version = ''
+            try { $version = (& $exe --version 2>&1 | Out-String).Trim() } catch { }
+            Write-Host "Smooth downloaded: $version"
+            $ok = $true
+          } catch {
+            Write-Host "WARNING: Smooth install skipped: $($_.Exception.Message)"
+            Remove-Item $exe -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path $dir) { icacls $dir /grant 'Users:(OI)(CI)RX' | Out-Null }
+          "AISTVM_SMOOTH_OK=$([int]$ok)" >> $env:GITHUB_ENV
       - name: Set wallpaper and desktop icons
         timeout-minutes: 3
         run: |
@@ -429,12 +584,18 @@ jobs:
                   <taskbar:DesktopApp DesktopApplicationID="Microsoft.Windows.Explorer" />
                   <taskbar:DesktopApp DesktopApplicationLinkPath="%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk" />
                   <taskbar:UWA AppUserModelID="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App" />
+                  <taskbar:UWA AppUserModelID="Microsoft.WindowsStore_8wekyb3d8bbwe!App" />
                   <taskbar:DesktopApp DesktopApplicationLinkPath="%APPDATA%\Microsoft\Windows\Start Menu\Programs\Accessories\Notepad.lnk" />
                 </taskbar:TaskbarPinList>
               </defaultlayout:TaskbarLayout>
             </CustomTaskbarLayoutCollection>
           </LayoutModificationTemplate>
           '@
+          # Image bị bỏ qua bước cài Store (Server 2022) thì bỏ luôn ghim Store:
+          # ghim một app không tồn tại làm Windows từ chối cả Start layout.
+          if ($env:AISTVM_STORE_SKIP -eq '1') {
+            $layoutXml = ($layoutXml -split "`n" | Where-Object { $_ -notmatch 'Microsoft\.WindowsStore_' }) -join "`n"
+          }
           $layoutXml | Set-Content -Path $layout -Encoding UTF8
           $explorerPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
           if (-not (Test-Path $explorerPolicy)) { New-Item -Path $explorerPolicy -Force | Out-Null }
@@ -490,11 +651,63 @@ jobs:
             "$(Get-Date -Format o) wallpaper=$($img.Name) applied=$applied" |
               Add-Content -Path 'C:\ProgramData\AISTVM\desktop.log' -ErrorAction SilentlyContinue
           }
+          # Cài và bật Smooth (vỏ desktop thay taskbar): nền tối, thanh tab dưới.
+          $smoothLog = 'C:\ProgramData\AISTVM\desktop.log'
+          $smoothSrc = 'C:\ProgramData\AISTVM\smooth\smooth.exe'
+          $smoothExe = Join-Path $env:LOCALAPPDATA 'Programs\Smooth\smooth.exe'
+          $winBuild = 0
+          try {
+            $winBuild = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber -ErrorAction Stop).CurrentBuildNumber
+          } catch { }
+          if ((Test-Path $smoothSrc) -and ($winBuild -ge 22000)) {
+            try {
+              $cfgDir = Join-Path $env:LOCALAPPDATA 'Smooth'
+              New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
+              $cfgPath = Join-Path $cfgDir 'config.toml'
+              if (-not (Test-Path $cfgPath)) {
+                $cfgLines = @('[general]', 'welcomed = true', '', '[look]', 'theme = "dark"', '', '[bar]', 'edge = "bottom"')
+                Set-Content -Path $cfgPath -Value ($cfgLines -join "`r`n") -Encoding ASCII
+              }
+              if (-not (Test-Path $smoothExe)) {
+                $p = Start-Process -FilePath $smoothSrc -ArgumentList '--install' -PassThru -ErrorAction SilentlyContinue
+                if ($p -and -not $p.WaitForExit(15000)) {
+                  try { $p.Kill() } catch { }
+                }
+                if (-not (Test-Path $smoothExe)) {
+                  New-Item -ItemType Directory -Path (Split-Path $smoothExe -Parent) -Force | Out-Null
+                  Copy-Item $smoothSrc $smoothExe -Force
+                }
+              }
+              if (Test-Path $smoothExe) {
+                $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+                if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
+                Set-ItemProperty $run -Name 'Smooth' -Value ('"' + $smoothExe + '"') -Type String
+                Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' -Name 'Smooth' -ErrorAction SilentlyContinue
+                if (-not (Get-Process -Name 'smooth' -ErrorAction SilentlyContinue)) {
+                  Start-Process -FilePath $smoothExe
+                  Start-Sleep -Seconds 4
+                }
+                if (Get-Process -Name 'smooth' -ErrorAction SilentlyContinue) {
+                  "$(Get-Date -Format o) smooth=running" | Add-Content -Path $smoothLog -ErrorAction SilentlyContinue
+                } else {
+                  "$(Get-Date -Format o) smooth=exited" | Add-Content -Path $smoothLog -ErrorAction SilentlyContinue
+                }
+              } else {
+                "$(Get-Date -Format o) smooth=install-failed" | Add-Content -Path $smoothLog -ErrorAction SilentlyContinue
+              }
+            } catch {
+              "$(Get-Date -Format o) smooth=error $($_.Exception.Message)" | Add-Content -Path $smoothLog -ErrorAction SilentlyContinue
+            }
+          } elseif (Test-Path $smoothSrc) {
+            "$(Get-Date -Format o) smooth=skipped-build-$winBuild" | Add-Content -Path $smoothLog -ErrorAction SilentlyContinue
+          } else {
+            "$(Get-Date -Format o) smooth=skipped-no-exe" | Add-Content -Path $smoothLog -ErrorAction SilentlyContinue
+          }
           Unregister-ScheduledTask -TaskName 'AISTVM-Desktop' -Confirm:$false -ErrorAction SilentlyContinue
-          # Dọn toàn bộ script tạm sau khi cấu hình desktop xong.
-          foreach ($leftover in @('C:\ProgramData\AISTVM\prepare-profile.ps1', 'C:\ProgramData\AISTVM\setup.json')) {
+          # Dọn toàn bộ script và bộ cài tạm sau khi cấu hình desktop xong.
+          foreach ($leftover in @('C:\ProgramData\AISTVM\prepare-profile.ps1', 'C:\ProgramData\AISTVM\setup.json', 'C:\ProgramData\AISTVM\smooth')) {
             for ($attempt = 0; $attempt -lt 8 -and (Test-Path -LiteralPath $leftover); $attempt++) {
-              Remove-Item -LiteralPath $leftover -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $leftover -Recurse -Force -ErrorAction SilentlyContinue
               if (Test-Path -LiteralPath $leftover) { Start-Sleep -Milliseconds 300 }
             }
           }
@@ -503,7 +716,7 @@ jobs:
             Remove-Item -LiteralPath $selfPath -Force -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath $selfPath) { Start-Sleep -Milliseconds 300 }
           }
-          $leftoverTargets = @('C:\ProgramData\AISTVM\prepare-profile.ps1', 'C:\ProgramData\AISTVM\setup.json', $selfPath)
+          $leftoverTargets = @('C:\ProgramData\AISTVM\prepare-profile.ps1', 'C:\ProgramData\AISTVM\setup.json', 'C:\ProgramData\AISTVM\smooth', $selfPath)
           $pendingCleanup = @($leftoverTargets | Where-Object { Test-Path -LiteralPath $_ })
           if ($pendingCleanup.Count -gt 0) {
             $quotedTargets = ($pendingCleanup | ForEach-Object { "'$_'" }) -join ','
@@ -517,7 +730,7 @@ jobs:
           $p = New-ScheduledTaskPrincipal -UserId $env:AISTVM_USERNAME -LogonType Interactive -RunLevel Highest
           Register-ScheduledTask -TaskName 'AISTVM-Desktop' -Action $a -Trigger $t -Principal $p -Force | Out-Null
 
-      - name: Prepare the RDP profile (wallpaper + ẩn icon)
+      - name: Prepare the RDP profile (Microsoft Store + wallpaper)
         timeout-minutes: 6
         env:
           # Bí mật chỉ dùng để tạo task chạy ngay dưới tài khoản RDP; không in ra log.
@@ -526,14 +739,31 @@ jobs:
           AISTVM_REPORT_KEY: ${{ secrets.AISTVM_REPORT_KEY }}
         run: |
           $ErrorActionPreference = 'Continue'
-          # Server 2022 không có Microsoft Store và Smooth: chỉ đặt hình nền và ẩn
-          # icon desktop ngay trong profile RDP trước lần đăng nhập đầu tiên.
+          # Store và hình nền phải có NGAY khi người dùng đăng nhập lần đầu.
+          # Task kiểu "-AtLogOn" trước đây chỉ chạy sau khi đăng nhập nên người
+          # dùng thường thấy desktop trắng và không thấy Store (đăng ký muộn).
+          # Ở đây task được đăng ký bằng mật khẩu RDP và CHẠY NGAY, nên profile
+          # của tài khoản RDP được tạo trước, Store được đăng ký cho đúng SID và
+          # hình nền được ghi vào HKCU của chính tài khoản đó.
           $rdpUser = $env:AISTVM_USERNAME
           $dir = 'C:\ProgramData\AISTVM'
           New-Item -ItemType Directory -Path $dir -Force | Out-Null
           icacls $dir /grant 'Users:(OI)(CI)R' | Out-Null
           $statusPath = Join-Path $dir 'setup.json'
           Remove-Item $statusPath -Force -ErrorAction SilentlyContinue
+          # Image không hỗ trợ Appx (đã bỏ qua ở bước cài Store) thì đừng gọi Appx
+          # trong pwsh nữa: mỗi lần gọi chỉ đổ thêm lỗi vào log. Nơi tra được
+          # Appx là Windows PowerShell 5.1.
+          $storeSupported = ($env:AISTVM_STORE_SKIP -ne '1')
+          $storeError = if ($storeSupported) { 'Store payload not staged on this image' } else { 'image này không kèm Microsoft Store (đã bỏ qua bước cài)' }
+          $ps51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $pkgPath = ''
+          if ($storeSupported -and (Test-Path $ps51)) {
+            $probe = (& $ps51 -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `
+              "try { 'PKG:' + (Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsStore' -ErrorAction Stop | Select-Object -First 1).InstallLocation } catch { 'PKG:' }" 2>$null | Out-String)
+            if ($probe -match 'PKG:([^\r\n]*)') { $pkgPath = $Matches[1].Trim() }
+          }
+          $manifest = if ($pkgPath) { Join-Path $pkgPath 'AppxManifest.xml' } else { $null }
           $wallPriority = @{ '.png' = 0; '.bmp' = 1; '.webp' = 2; '.jpg' = 3; '.jpeg' = 3 }
           $wall = Get-ChildItem -Path $dir -File -Filter 'wallpaper.*' -ErrorAction SilentlyContinue |
             Where-Object { $wallPriority.ContainsKey($_.Extension.ToLower()) } |
@@ -543,6 +773,18 @@ jobs:
           $body = @"
           `$ErrorActionPreference = 'Continue'
           `$result = [ordered]@{ store = `$false; wallpaper = `$false; error = '' }
+          try {
+            if ('$manifest' -and (Test-Path '$manifest')) {
+              if (-not (Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue)) {
+                Add-AppxPackage -Register '$manifest' -DisableDevelopmentMode -ErrorAction Stop
+              }
+              `$result.store = `$null -ne (Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue)
+            } else {
+              `$result.error = '$storeError'
+            }
+          } catch {
+            `$result.error = "Store: " + `$_.Exception.Message
+          }
           try {
             if ('$wall') {
               `$desk = 'HKCU:\Control Panel\Desktop'
@@ -567,6 +809,8 @@ jobs:
           `$result | ConvertTo-Json -Compress | Set-Content -Path '$statusPath' -Encoding UTF8
           "@
           Set-Content -Path $script -Value $body -Encoding UTF8
+          # Chạy script này bằng Windows PowerShell 5.1: trên Server 2022, pwsh 7
+          # không nạp được module Appx nên phần Store (và task đăng nhập lại) hỏng.
           $pwsh = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
           $action = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$script`""
           $registered = $false
@@ -596,8 +840,63 @@ jobs:
           } else {
             $setup.error = if ($registered) { 'prepare task did not report back' } else { 'prepare task could not start' }
           }
-          $setup | Add-Member -NotePropertyName store -NotePropertyValue $false -Force
-          $summary = "wallpaper=$($setup.wallpaper) store=false (Server 2022 không có Store/Smooth)"
+          # Mỗi SKU có Store theo cách khác nhau, nên chấp nhận cả 3 trạng thái:
+          #   registered  - đã đăng ký cho đúng SID của tài khoản RDP;
+          #   provisioned - image đã provision sẵn (Windows 11 ARM64, Win11): profile
+          #                 mới tự nhận Store ở lần đăng nhập đầu, không cần đăng ký;
+          #   none        - image không kèm Store (thường là Server 2022).
+          $sid = (Get-LocalUser -Name $rdpUser -ErrorAction SilentlyContinue).SID.Value
+          $storeMode = ''
+          if ($storeSupported) {
+            $storePkg = Get-AppxPackage -AllUsers -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($storePkg -and $sid) {
+              $users = @($storePkg.PackageUserInformation | ForEach-Object { $_.UserSecurityId.Sid })
+              if ($users -contains $sid) { $storeMode = 'registered' }
+            }
+            if (-not $storeMode) {
+              $provisioned = Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq 'Microsoft.WindowsStore' -or $_.PackageName -like 'Microsoft.WindowsStore*' }
+              if ($provisioned) { $storeMode = 'provisioned' }
+            }
+          }
+          if ($storeMode) {
+            $setup.store = $true
+            $setup | Add-Member -NotePropertyName store_mode -NotePropertyValue $storeMode -Force
+          } elseif (-not $setup.error) {
+            $setup.error = 'image này không kèm Microsoft Store'
+          }
+          if (-not $setup.store) {
+            # Dự phòng: đăng ký lại trong phiên đăng nhập đầu tiên của người dùng.
+            if ($manifest -and (Test-Path $manifest)) {
+              $logonScript = Join-Path $dir 'register-store.ps1'
+              $logonBody = @'
+          $ErrorActionPreference = 'Continue'
+          if (-not (Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue)) {
+            Add-AppxPackage -Register '__MANIFEST__' -DisableDevelopmentMode -ErrorAction SilentlyContinue
+          }
+          Unregister-ScheduledTask -TaskName 'AISTVM-RegisterStore' -Confirm:$false -ErrorAction SilentlyContinue
+          $selfPath = $PSCommandPath
+          for ($attempt = 0; $attempt -lt 10 -and (Test-Path -LiteralPath $selfPath); $attempt++) {
+            Remove-Item -LiteralPath $selfPath -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $selfPath) { Start-Sleep -Milliseconds 300 }
+          }
+          if (Test-Path -LiteralPath $selfPath) {
+            $cleanupCode = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$selfPath' -Force -ErrorAction SilentlyContinue"
+            $encodedCleanup = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanupCode))
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encodedCleanup" -WindowStyle Hidden
+          }
+          '@
+              $logonBody = $logonBody.Replace('__MANIFEST__', $manifest)
+              Set-Content -Path $logonScript -Value $logonBody -Encoding UTF8
+              $logonAction = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$logonScript`""
+              $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $rdpUser
+              $logonPrincipal = New-ScheduledTaskPrincipal -UserId $rdpUser -LogonType Interactive -RunLevel Highest
+              Register-ScheduledTask -TaskName 'AISTVM-RegisterStore' -Action $logonAction `
+                -Trigger $logonTrigger -Principal $logonPrincipal -Force -ErrorAction SilentlyContinue | Out-Null
+              Write-Host 'Store not registered yet; queued the first-logon task as a fallback.'
+            }
+          }
+          $summary = "wallpaper=$($setup.wallpaper) store=$($setup.store)"
           if ($setup.error) { $summary += " error=$($setup.error)" }
           Write-Host "Desktop setup: $summary"
           if ($env:AISTVM_BOT_URL -and $env:AISTVM_REPORT_KEY) {
@@ -730,7 +1029,7 @@ jobs:
           } finally {
             Remove-Item Env:AISTVM_GITHUB_TOKEN -ErrorAction SilentlyContinue
           }
-          # Xoá luôn bản checkout cục bộ (workflow, wallpaper, monitor, drive client,
+          # Xoá luôn bản checkout cục bộ (workflow, wallpaper, monitor,
           # .git) để không còn source/code sót trên ổ C:/D:. Giữ lại thư mục làm việc
           # rỗng để các bước sau không bị lỗi đường dẫn hiện tại.
           try {
